@@ -6,7 +6,8 @@ Pulls sort-time repair iteration state from TRACE for NVL die substructures
 and writes arr_records.csv into C:\\Brita_Work\\<lot>_hry_analysis\\ for each
 sort lot — the same schema the ELFE dashboard reads.
 
-Talks to the TRACE MCP daemon via HTTP JSON-RPC at localhost:9100/mcp.
+Talks to the TRACE MCP daemon via HTTP JSON-RPC at localhost:9100/mcp (via the
+shared trace-mcp-client package -- see requirements.txt).
 Does NOT require BRITA+.exe — pure Python decode using the indicator XML.
 
 Usage:
@@ -14,8 +15,8 @@ Usage:
     python sort_hry_decode.py --raw-csv raw.csv --tiles CPU --vids D6J47Q4600825
     python sort_hry_decode.py --raw-csv raw.csv --tiles HUB GCD --out-dir C:\\Brita_Work
 
-Known consumers (check before making a breaking change to CLI args, output
-schema, or the TraceMCPClient interface):
+Known consumers (check before making a breaking change to CLI args or output
+schema):
   - nvl-elfe-dashboard: elfe_pipeline.py::run_hry_sort_pull() shells out to
     this script for the ELFE dashboard's "HRY (Sort)" independent pull.
 """
@@ -23,7 +24,6 @@ schema, or the TraceMCPClient interface):
 import argparse
 import csv
 import fnmatch
-import json
 import os
 import sys
 import time
@@ -38,16 +38,12 @@ except ImportError:
     pass
 
 try:
-    import requests
-    HAS_REQUESTS = True
-except ImportError:
-    HAS_REQUESTS = False
-
-try:
     import pandas as pd
     HAS_PANDAS = True
 except ImportError:
     HAS_PANDAS = False
+
+from trace_mcp_client import TraceMCPClient, parse_trace_csv, DEFAULT_TRACE_MCP_URL
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -56,7 +52,6 @@ _BRITA_DIR = Path(os.path.expanduser("~")) / (
 )
 _NVL_IND = _BRITA_DIR / "NVL_Indicators"
 BRITA_WORK = Path(r"C:\Brita_Work")
-TRACE_MCP_URL = "http://localhost:9100/mcp"
 
 # ── Tile configuration ─────────────────────────────────────────────────────────
 #
@@ -125,88 +120,6 @@ ARR_COLS = [
     "Physical_Sets", "Physical_Way32s", "Physical_Rows", "SubBlock",
     "has_physical_decode", "Coord_basis", "Data_quality_flag",
 ]
-
-# ── TRACE MCP HTTP client ──────────────────────────────────────────────────────
-
-class TraceMCPClient:
-    """Thin HTTP JSON-RPC client for the TRACE MCP daemon at localhost:9100/mcp."""
-
-    def __init__(self, url=TRACE_MCP_URL, timeout=600):
-        self.url = url
-        self.timeout = timeout
-        self._req_id = 0
-        self._session = None
-        self._initialized = False
-
-    def _post(self, payload: dict) -> dict:
-        if not HAS_REQUESTS:
-            raise RuntimeError("requests package required: pip install requests")
-        headers = {"Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream"}
-        if self._session:
-            headers["mcp-session-id"] = self._session
-        r = requests.post(self.url, json=payload, headers=headers, timeout=self.timeout)
-        r.raise_for_status()
-        # Capture session ID from response if present
-        sid = r.headers.get("mcp-session-id")
-        if sid:
-            self._session = sid
-        return r.json()
-
-    def _next_id(self) -> int:
-        self._req_id += 1
-        return self._req_id
-
-    def initialize(self):
-        if self._initialized:
-            return
-        resp = self._post({
-            "jsonrpc": "2.0", "id": self._next_id(), "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "sort_hry_decode", "version": "1"},
-            },
-        })
-        if "error" in resp:
-            raise RuntimeError(f"TRACE MCP initialize failed: {resp['error']}")
-        self._initialized = True
-
-    def call_tool(self, name: str, arguments: dict) -> dict:
-        self.initialize()
-        resp = self._post({
-            "jsonrpc": "2.0", "id": self._next_id(), "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        })
-        if "error" in resp:
-            raise RuntimeError(f"TRACE MCP tool {name!r} failed: {resp['error']}")
-        result = resp.get("result", {})
-        # Extract text content from MCP tool result envelope
-        content = result.get("content", [])
-        if content and isinstance(content, list):
-            text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError:
-                return {"raw": text}
-        return result
-
-    def find_jobs(self, filter_dict: dict) -> list:
-        result = self.call_tool("find_jobs", {"filter": filter_dict})
-        jobs = result if isinstance(result, list) else result.get("jobs", [])
-        return jobs
-
-    def get_test_results(self, jobs: list, test_instance_names: list,
-                         visual_ids: list = None, save_to_file: bool = True) -> dict:
-        args = {
-            "jobs": jobs,
-            "testInstanceNames": test_instance_names,
-            "saveToFile": save_to_file,
-        }
-        if visual_ids:
-            args["visualIds"] = visual_ids
-        return self.call_tool("get_test_results", args)
-
 
 # ── Indicator XML loading ──────────────────────────────────────────────────────
 
@@ -295,14 +208,17 @@ def load_repair_map(xml_path: str, repair_token_substr: str = "_R_HRY_RAWSTR") -
 def parse_trace_results(result: dict, visual_ids: list = None) -> dict:
     """Parse get_test_results output into {vid: {instance_name: raw_string}}.
 
-    Handles both inline 'rows' and saved-to-file path responses.
+    Handles both inline 'rows' and saved-to-file path responses. The
+    saved-to-file case (the one actually exercised in practice, since every
+    call site here uses save_to_file=True) delegates to the shared
+    trace_mcp_client.parse_trace_csv().
     """
     vid_instances = defaultdict(dict)
 
     # Try filePath first (saveToFile=True lands here)
     file_path = result.get("filePath") or result.get("file_path")
     if file_path and os.path.exists(file_path):
-        return _parse_trace_csv(file_path, visual_ids)
+        return parse_trace_csv(file_path, visual_ids)
 
     # Inline rows
     rows = result.get("rows") or result.get("results") or []
@@ -315,32 +231,6 @@ def parse_trace_results(result: dict, visual_ids: list = None) -> dict:
                 if visual_ids is None or vid in visual_ids:
                     vid_instances[vid][inst] = str(val)
 
-    return dict(vid_instances)
-
-
-def _parse_trace_csv(path: str, visual_ids=None) -> dict:
-    """Parse a TRACE get_test_results CSV file."""
-    vid_instances = defaultdict(dict)
-    import csv as _csv
-    try:
-        with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
-            reader = _csv.DictReader(f)
-            # Normalize field names
-            for row in reader:
-                norm = {k.strip().lower(): v for k, v in row.items()}
-                vid = norm.get("visualid") or norm.get("visual_id") or norm.get("vid", "")
-                # Live TRACE get_test_results CSV exports use the column name
-                # "TestName" (not "TestInstanceName") -- without "testname" here
-                # this silently dropped every row's instance name, so repair
-                # tokens never matched (masqueraded as "0 rows written").
-                inst = (norm.get("testname") or norm.get("testinstancename")
-                        or norm.get("test_instance_name") or norm.get("instance", ""))
-                val = norm.get("value") or norm.get("hry_string") or norm.get("rawstr", "")
-                if vid and inst and val and val.strip():
-                    if visual_ids is None or vid in visual_ids:
-                        vid_instances[vid][inst] = val.strip()
-    except Exception as exc:
-        print(f"[sort-hry] Warning: could not parse CSV {path}: {exc}")
     return dict(vid_instances)
 
 
@@ -648,14 +538,14 @@ def main():
                         help="Filter to specific VIDs (default: all VIDs in raw.csv)")
     parser.add_argument("--out-dir", default=str(BRITA_WORK),
                         help=f"Output base directory (default: {BRITA_WORK})")
-    parser.add_argument("--trace-url", default=TRACE_MCP_URL,
-                        help=f"TRACE MCP HTTP URL (default: {TRACE_MCP_URL})")
+    parser.add_argument("--trace-url", default=DEFAULT_TRACE_MCP_URL,
+                        help=f"TRACE MCP HTTP URL (default: {DEFAULT_TRACE_MCP_URL})")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    trace = TraceMCPClient(url=args.trace_url)
+    trace = TraceMCPClient(client_name="sort_hry_decode", url=args.trace_url)
 
     # Verify TRACE connectivity
     try:
